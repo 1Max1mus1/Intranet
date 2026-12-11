@@ -41,6 +41,7 @@ class PairingManager:
         self.next_identity = store.identity_dir / "next"
         self.original_peer = store.peer_certificate.read_bytes() if store.peer_certificate.exists() else None
         self.original_static_peers = list(config.static_peers)
+        self.original_peer_address = config.peer_address
         if self.renewed:
             self.original_key = (store.identity_dir / "device-key.pem").read_bytes()
             self.original_certificate = (store.identity_dir / "device-cert.pem").read_bytes()
@@ -70,6 +71,7 @@ class PairingManager:
         else:
             self.store.peer_certificate.write_bytes(self.original_peer)
         self.config.static_peers = self.original_static_peers
+        self.config.peer_address = self.original_peer_address
         self.store.save(self.config)
 
     def offer(self, on_code: Callable[[str, int], None], on_done: Callable[[str], None]) -> None:
@@ -112,6 +114,7 @@ class PairingManager:
                     registry.pair(code, peer_certificate)
                     self.store.peer_certificate.write_bytes(peer_certificate)
                     self.config.static_peers = [f"{address[0]}:{peer_port}"]
+                    self.config.peer_address = f"{address[0]}:{peer_port}"
                     self.store.save(self.config)
                     self._commit_identity()
                     send_json(connection, {"type": "pair_result", "status": "ok"})
@@ -159,6 +162,7 @@ class PairingManager:
                 self.store.registry.register(peer_certificate)
                 self.store.peer_certificate.write_bytes(peer_certificate)
                 self.config.static_peers = [f"{host}:{port}"]
+                self.config.peer_address = f"{host}:{port}"
                 self.store.save(self.config)
                 self._commit_identity()
                 commit_auth = pair_auth(code, "commit", nonce, certificate.decode("utf-8"), peer_certificate.decode("utf-8"))

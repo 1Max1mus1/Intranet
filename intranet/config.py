@@ -21,6 +21,7 @@ class AppConfig:
     tcp_port: int = 47630
     discovery_port: int = 47620
     static_peers: list[str] = field(default_factory=list)
+    peer_address: str = ""
     trusted_networks: list[str] = field(default_factory=list)
     exclusions: list[str] = field(default_factory=list)
     history_days: int = 30
@@ -71,7 +72,7 @@ class ConfigStore:
         return PairingRegistry(self.data_dir / "paired.json")
 
 
-def run_hidden(command: list[str], timeout: int):
+def run_hidden(command: list[str], timeout: int = 8) -> subprocess.CompletedProcess:
     startup = subprocess.STARTUPINFO()
     startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     startup.wShowWindow = subprocess.SW_HIDE
@@ -118,6 +119,10 @@ def primary_interface() -> dict | None:
     interfaces = ipv4_summary()["interfaces"]
     for item in interfaces:
         if "WLAN" in str(item.get("InterfaceAlias", "")).upper():
+            return item
+    virtual = ("Tailscale", "Meta", "VirtualBox", "WSL", "Hyper-V", "TAP", "Bluetooth")
+    for item in interfaces:
+        if not any(name.lower() in str(item.get("InterfaceAlias", "")).lower() for name in virtual):
             return item
     return interfaces[0] if interfaces else None
 

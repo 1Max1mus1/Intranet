@@ -125,7 +125,7 @@ class IntranetService:
         self.active_remotes: set[RemotePeer] = set()
         self.text_queue: queue.Queue[str] = queue.Queue()
         self.text_worker: threading.Thread | None = None
-        self.network_checked = 0.0
+        self.last_network_check = 0.0
         self.current_network = "offline"
         self.network_grace_until = 0.0
         self.retry_delays: dict[str, float] = {}
@@ -144,18 +144,21 @@ class IntranetService:
         self.text_worker.start()
         self.emit("status", text="服务已启动")
 
-    def _allowed(self) -> bool:
+    def _current_network(self) -> str:
         now = time.monotonic()
-        if now - self.network_checked >= 2:
+        if now - self.last_network_check >= 2:
             current = network_id()
-            self.network_checked = now
+            self.last_network_check = now
             if current == "offline" and self.current_network in self.config.trusted_networks and now < self.network_grace_until:
                 current = self.current_network
             else:
                 self.current_network = current
             if current in self.config.trusted_networks:
                 self.network_grace_until = now + 5
-        allowed = self.current_network in self.config.trusted_networks
+        return self.current_network
+
+    def _allowed(self) -> bool:
+        allowed = self._current_network() in self.config.trusted_networks
         if not allowed:
             self.emit_throttled("network", f"当前网络未受信任：{self.current_network}")
         return allowed
