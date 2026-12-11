@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
@@ -27,6 +28,40 @@ def safe_path(value: str) -> str:
     if path.parts[0].endswith(":"):
         raise ValueError("不允许绝对路径")
     return path.as_posix()
+
+
+def _replace_file(source: Path, destination: Path) -> Path | None:
+    if os.name != "nt":
+        backup = None
+        if destination.exists():
+            backup = destination.with_name(f".intranet-spike-old-{uuid.uuid4().hex}.tmp")
+            shutil.copy2(destination, backup)
+        try:
+            os.replace(source, destination)
+        except OSError:
+            if backup and backup.exists():
+                backup.unlink(missing_ok=True)
+            raise
+        return backup
+    if not destination.exists():
+        os.replace(source, destination)
+        return None
+    backup = destination.with_name(f".intranet-spike-old-{uuid.uuid4().hex}.tmp")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    replace_file = kernel32.ReplaceFileW
+    replace_file.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
+    replace_file.restype = ctypes.c_int
+    last_error = 0
+    for attempt in range(3):
+        if replace_file(str(destination), str(source), str(backup), 0, None, None):
+            return backup
+        last_error = ctypes.get_last_error()
+        if last_error not in (5, 32, 1175):
+            break
+        time.sleep(0.3 * (attempt + 1))
+    if last_error in (5, 32, 1175):
+        raise PermissionError(f"目标文件正被其他程序占用：{destination.name}，关闭文件后会自动重试")
+    raise OSError(last_error, ctypes.FormatError(last_error), str(destination))
 
 
 @dataclass
@@ -86,21 +121,47 @@ class HistoryStore:
         self.max_bytes = max_bytes
         self.root.mkdir(parents=True, exist_ok=True)
 
-    def preserve(self, source: Path, original_path: str, reason: str) -> str:
+    def preserve(self, source: Path, original_path: str, reason: str, file_name: str | None = None) -> str:
         entry_id = uuid.uuid4().hex
         destination = self.root / entry_id
         destination.mkdir()
-        shutil.copy2(source, destination / source.name)
+        stored_name = file_name or source.name
+        shutil.copy2(source, destination / stored_name)
         metadata = {
             "id": entry_id,
             "original_path": original_path,
-            "file_name": source.name,
+            "file_name": stored_name,
             "stored_at_ns": time.time_ns(),
             "size": source.stat().st_size,
             "reason": reason,
         }
         (destination / "metadata.json").write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
         return entry_id
+    def preserve_move(self, source: Path, original_path: str, reason: str, file_name: str | None = None) -> str:
+        entry_id = uuid.uuid4().hex
+        destination = self.root / entry_id
+        destination.mkdir()
+        stored_name = file_name or source.name
+        stored = destination / stored_name
+        size = source.stat().st_size
+        try:
+            os.replace(source, stored)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (17, 1004, 1005) and getattr(exc, "errno", None) != 18:
+                raise
+            shutil.copy2(source, stored)
+            source.unlink()
+        metadata = {
+            "id": entry_id,
+            "original_path": original_path,
+            "file_name": stored_name,
+            "stored_at_ns": time.time_ns(),
+            "size": size,
+            "reason": reason,
+        }
+        (destination / "metadata.json").write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
+        return entry_id
+
 
     def entries(self) -> list[dict]:
         result = []
@@ -150,6 +211,8 @@ class SyncEngine:
         excluded: tuple[str, ...] = (),
         history_days: int = 30,
         history_bytes: int = 20 * 1024**3,
+        settle_seconds: float = 0.0,
+        settle_min_bytes: int = 0,
     ):
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -159,6 +222,10 @@ class SyncEngine:
         self.state_path = self.metadata_root / "state.json"
         self.excluded = tuple(safe_path(item) for item in excluded)
         self.history = HistoryStore(self.metadata_root / "history", history_days, history_bytes)
+        self.settle_seconds = max(0.0, settle_seconds)
+        self.settle_min_bytes = max(0, settle_min_bytes)
+        self._settle_seen: dict[str, tuple[int, int, float]] = {}
+        self._pending_paths: set[str] = set()
         self.records: dict[str, Record] = {}
         self.lock = threading.RLock()
         self.sync_lock = threading.RLock()
@@ -170,8 +237,8 @@ class SyncEngine:
             self.records = {item["file_id"]: Record(**item) for item in values["records"]}
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, KeyError, TypeError):
-            self.records = {}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f"同步元数据损坏或无法读取，已停止以避免重建冲突：{self.state_path}") from exc
 
     def _save(self) -> None:
         temporary = self.state_path.with_suffix(".tmp")
@@ -220,6 +287,26 @@ class SyncEngine:
     def _scan_unlocked(self) -> None:
         self._load()
         disk = self._disk()
+        if self.settle_seconds > 0:
+            now = time.monotonic()
+            stable = {}
+            seen = {}
+            pending = set()
+            for relative, (path, stat) in disk.items():
+                if stat.st_size < self.settle_min_bytes:
+                    stable[relative] = (path, stat)
+                    continue
+                signature = (stat.st_size, stat.st_mtime_ns)
+                previous_seen = self._settle_seen.get(relative)
+                first_seen = previous_seen[2] if previous_seen and previous_seen[:2] == signature else now
+                seen[relative] = (signature[0], signature[1], first_seen)
+                if now - first_seen >= self.settle_seconds:
+                    stable[relative] = (path, stat)
+                else:
+                    pending.add(relative)
+            self._settle_seen = seen
+            self._pending_paths = pending
+            disk = stable
         previous = self.records
         previous_paths = {record.path: record for record in previous.values()}
         previous_native = {record.native_id: record for record in previous.values() if record.native_id}
@@ -260,6 +347,9 @@ class SyncEngine:
                 continue
             if old.path in disk or self.is_excluded(old.path):
                 continue
+            if old.path in self._pending_paths:
+                updated[old.file_id] = old
+                continue
             if old.deleted:
                 updated[old.file_id] = old
             else:
@@ -268,12 +358,13 @@ class SyncEngine:
                     old.size, time.time_ns(), old.sha256, old.native_id,
                 )
         self.records = updated
-        self._save()
+        if updated != previous:
+            self._save()
 
     def manifest(self) -> list[dict]:
         with self.lock:
             self.scan()
-            return [record.wire() for record in self.records.values()]
+            return [record.wire() for record in self.records.values() if record.path not in self._pending_paths]
 
     def _adopt(self, remote: Record) -> None:
         with self.lock:
@@ -285,16 +376,17 @@ class SyncEngine:
             self.records[remote.file_id] = Record(**remote.wire(), native_id=native_id)
             self._save()
 
-    def _preserve_history(self, path: Path, relative: str, reason: str) -> None:
+    def _preserve_history(self, path: Path, relative: str, reason: str, file_name: str | None = None) -> None:
         if path.exists():
-            self.history.preserve(path, relative, reason)
+            self.history.preserve(path, relative, reason, file_name=file_name)
 
-    def _conflict_copy(self, source: Path) -> None:
+    def _conflict_copy(self, source: Path, original_name: str | None = None) -> None:
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        target = source.with_name(f"{source.stem} (冲突-{self.device}-{stamp}){source.suffix}")
+        name = Path(original_name or source.name)
+        target = source.with_name(f"{name.stem} (冲突-{self.device}-{stamp}){name.suffix}")
         counter = 1
         while target.exists():
-            target = target.with_name(f"{source.stem} (冲突-{self.device}-{stamp}-{counter}){source.suffix}")
+            target = target.with_name(f"{name.stem} (冲突-{self.device}-{stamp}-{counter}){name.suffix}")
             counter += 1
         shutil.copy2(source, target)
 
@@ -317,6 +409,8 @@ class SyncEngine:
             current = self.records.get(requested.file_id)
             if current is None or current.deleted or current.wire() != requested.wire():
                 raise FileNotFoundError("文件版本已变化")
+            if current.path in self._pending_paths:
+                raise FileNotFoundError("文件正在写入，请稍后重试")
             if offset < 0 or offset > current.size:
                 raise ValueError("无效续传偏移")
             source = self.path_for(current.path).open("rb")
@@ -358,35 +452,41 @@ class SyncEngine:
             conflict = True
         if remote.deleted:
             if local_path.exists():
-                self._preserve_history(local_path, local.path if local else remote.path, "sync-delete")
+                self.history.preserve_move(
+                    local_path, local.path if local else remote.path, "sync-delete", file_name=local_path.name
+                )
                 stats.history_entries += 1
-                local_path.unlink()
             self._adopt(remote)
             stats.deletes += 1
             return
         if local and local.path != remote.path and local.sha256 == remote.sha256 and local_path.exists():
-            if destination.exists() and destination != local_path:
-                self._preserve_history(destination, remote.path, "path-replaced")
-                destination.unlink()
-            os.replace(local_path, destination)
+            backup = _replace_file(local_path, destination)
+            if backup is not None:
+                self._preserve_history(backup, remote.path, "path-replaced", file_name=destination.name)
+                stats.history_entries += 1
+                backup.unlink(missing_ok=True)
             self._adopt(remote)
             stats.renames_without_download += 1
             return
         temporary = destination.parent / f".intranet-spike-{remote.file_id}-{remote.sha256[:16]}.part"
         completed = False
+        backup: Path | None = None
         try:
             stats.resumed_bytes += temporary.stat().st_size if temporary.exists() else 0
             stats.downloaded_bytes += self._download_from(peer, remote, temporary)
             if temporary.stat().st_size != remote.size or hash_file(temporary) != remote.sha256:
                 temporary.unlink(missing_ok=True)
                 raise ValueError("文件内容校验失败")
-            if conflict and local_path.exists():
-                self._conflict_copy(local_path)
-                stats.conflicts += 1
-            if destination.exists():
-                self._preserve_history(destination, remote.path, "sync-overwrite")
+            backup = _replace_file(temporary, destination)
+            if backup is not None:
+                if conflict:
+                    self._conflict_copy(backup, destination.name)
+                    stats.conflicts += 1
+                self._preserve_history(backup, remote.path, "sync-overwrite", file_name=destination.name)
                 stats.history_entries += 1
-            os.replace(temporary, destination)
+            elif conflict and local_path.exists() and local_path != destination:
+                self._conflict_copy(local_path, destination.name)
+                stats.conflicts += 1
             os.utime(destination, ns=(remote.mtime_ns, remote.mtime_ns))
             self._adopt(remote)
             stats.downloaded_files += 1
@@ -394,6 +494,8 @@ class SyncEngine:
         finally:
             if completed:
                 temporary.unlink(missing_ok=True)
+            if completed and backup is not None and backup.exists():
+                backup.unlink(missing_ok=True)
 
     def restore(self, entry_id: str) -> Path:
         restored = self.history.restore(entry_id, self.root)

@@ -19,7 +19,7 @@ def main() -> None:
     args = parser.parse_args()
     root = (Path(__file__).resolve().parent.parent / ".validation-data" / "product-smoke").resolve()
     shutil.rmtree(root, ignore_errors=True)
-    result = {"pairing": False, "a_to_b": False, "b_to_a": False, "text_a_to_b": False, "text_b_to_a": False, "pause_resume": False, "gui": False}
+    result = {"pairing": False, "a_to_b": False, "b_to_a": False, "text_a_to_b": False, "text_b_to_a": False, "pause_resume": False, "pause_disconnects_active": False, "gui": False}
     try:
         store_a = ConfigStore(root / "A-data")
         store_b = ConfigStore(root / "B-data")
@@ -55,6 +55,18 @@ def main() -> None:
             b.send_text("来自 B\nsecond line")
             assert wait_text(a) == "来自 B\nsecond line"
             result["text_b_to_a"] = True
+            for index in range(10):
+                a.send_text(f"order-{index}")
+            assert [wait_text(b) for _ in range(10)] == [f"order-{index}" for index in range(10)]
+            probe = a._connect(a._peers()[0])
+            a.toggle_pause()
+            try:
+                probe.manifest()
+                raise AssertionError("暂停后活动连接仍然可用")
+            except (OSError, ValueError, ConnectionError):
+                pass
+            a.toggle_pause()
+            result["pause_disconnects_active"] = True
             b.toggle_pause()
             (root / "A" / "paused.txt").write_text("resume", encoding="utf-8")
             time.sleep(2)
@@ -73,6 +85,9 @@ def main() -> None:
             window.withdraw()
             app = IntranetApp(window, store=ConfigStore(root / "gui-data"))
             app.show_page("transfer")
+            app._append_message("我", "memory-only")
+            app.clear_conversation()
+            assert not app.conversation.get("1.0", "end-1c")
             window.update_idletasks()
             window.update()
             assert ":" in app.local_endpoint.get()

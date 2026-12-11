@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-11-24T17:17:58.033181+00:00",
+  "timestamp": "2026-12-11T12:58:08.896396+00:00",
   "scope": "single-machine preliminary validation; two-computer acceptance remains pending",
   "checks": {
     "v1": {
@@ -29,11 +29,11 @@
     "v4": {
       "status": "informational",
       "large_bytes": 134217728,
-      "sync_seconds": 0.5417497000307776,
-      "sync_mbps": 1981.98877440818,
-      "local_copy_seconds": 0.14139990002149716,
-      "ratio_to_local_copy": 0.2610059590498417,
-      "small_file_seconds": 0.0769387999898754,
+      "sync_seconds": 0.2583496000152081,
+      "sync_mbps": 4156.158259725553,
+      "local_copy_seconds": 0.046666599984746426,
+      "ratio_to_local_copy": 0.18063352907068303,
+      "small_file_seconds": 0.02063719998113811,
       "acceptance": "pending two physical computers and SMB baseline; these numbers are not V4 acceptance evidence"
     }
   }

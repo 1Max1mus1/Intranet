@@ -43,8 +43,8 @@ class ConfigStore:
         try:
             values = json.loads(self.path.read_text(encoding="utf-8"))
             return AppConfig(**{key: value for key, value in values.items() if key in AppConfig.__dataclass_fields__})
-        except (OSError, ValueError, TypeError):
-            return AppConfig()
+        except (OSError, ValueError, TypeError) as exc:
+            raise ValueError(f"配置损坏或无法读取，未覆盖原文件：{self.path}") from exc
 
     def save(self, config: AppConfig) -> None:
         temporary = self.path.with_suffix(".tmp")
@@ -71,9 +71,24 @@ class ConfigStore:
         return PairingRegistry(self.data_dir / "paired.json")
 
 
+def run_hidden(command: list[str], timeout: int):
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = subprocess.SW_HIDE
+    return subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=timeout,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        startupinfo=startup,
+    )
+
+
 def network_id() -> str:
     try:
-        result = subprocess.run(["netsh", "wlan", "show", "interfaces"], capture_output=True, text=True, errors="replace", timeout=5)
+        result = run_hidden(["netsh", "wlan", "show", "interfaces"], timeout=5)
         for line in result.stdout.splitlines():
             match = re.match(r"^\s*SSID\s*:\s*(.+?)\s*$", line)
             if match:
@@ -90,7 +105,7 @@ def ipv4_summary() -> dict:
         "@{N='Prefix';E={$_.IPv4Address.PrefixLength}},@{N='Gateway';E={$_.IPv4DefaultGateway.NextHop}} | ConvertTo-Json -Compress"
     )
     try:
-        result = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, text=True, errors="replace", timeout=8)
+        result = run_hidden(["powershell", "-NoProfile", "-Command", script], timeout=8)
         value = json.loads(result.stdout) if result.stdout.strip() else []
         if isinstance(value, dict):
             value = [value]
@@ -99,10 +114,18 @@ def ipv4_summary() -> dict:
         return {"interfaces": []}
 
 
-def primary_ipv4() -> str:
+def primary_interface() -> dict | None:
     interfaces = ipv4_summary()["interfaces"]
-    if interfaces:
-        return str(interfaces[0]["IPv4"])
+    for item in interfaces:
+        if "WLAN" in str(item.get("InterfaceAlias", "")).upper():
+            return item
+    return interfaces[0] if interfaces else None
+
+
+def primary_ipv4() -> str:
+    interface = primary_interface()
+    if interface:
+        return str(interface["IPv4"])
     return "127.0.0.1"
 
 

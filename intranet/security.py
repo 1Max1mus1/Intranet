@@ -19,7 +19,7 @@ class PairingError(PermissionError):
     pass
 
 
-def create_identity(root: Path, common_name: str) -> tuple[Path, Path]:
+def create_identity(root: Path, common_name: str, valid_days: int = 3650) -> tuple[Path, Path]:
     root.mkdir(parents=True, exist_ok=True)
     key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
@@ -31,7 +31,7 @@ def create_identity(root: Path, common_name: str) -> tuple[Path, Path]:
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - timedelta(minutes=1))
-        .not_valid_after(now + timedelta(days=30))
+        .not_valid_after(now + timedelta(days=valid_days))
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(
             x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH]),
@@ -44,6 +44,12 @@ def create_identity(root: Path, common_name: str) -> tuple[Path, Path]:
     key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     certificate_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
     return key_path, certificate_path
+
+
+def certificate_expiry(certificate_path: Path):
+    if not certificate_path.exists():
+        return None
+    return x509.load_pem_x509_certificate(certificate_path.read_bytes()).not_valid_after_utc
 
 
 def fingerprint(certificate_pem: bytes) -> str:

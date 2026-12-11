@@ -55,7 +55,11 @@ class RemotePeer:
         context = client_context(key_path, certificate_path, peer_certificate)
         raw = socket.create_connection((host, port), timeout=10)
         raw.settimeout(5)
-        self.connection = context.wrap_socket(raw, server_hostname="validation-peer")
+        try:
+            self.connection = context.wrap_socket(raw, server_hostname="validation-peer")
+        except ssl.SSLCertVerificationError as exc:
+            raw.close()
+            raise ConnectionError("配对证书不匹配，请在两台电脑上重新配对以恢复连接") from exc
         expected = fingerprint(peer_certificate.read_bytes())
         actual = ssl.DER_cert_to_PEM_cert(self.connection.getpeercert(binary_form=True)).encode("ascii")
         if fingerprint(actual) != expected:
@@ -83,6 +87,12 @@ class RemotePeer:
             raise ValueError("文件版本或续传偏移在传输前发生变化")
         self.busy = True
         return SocketReader(self, current.size - offset), current
+
+    def ping(self) -> None:
+        send_json(self.connection, {"type": "ping"})
+        response = receive_json(self.connection)
+        if response.get("type") != "pong":
+            raise ValueError("连接检查失败")
 
     def send_text(self, text: str) -> None:
         if len(text.encode("utf-8")) > 1_000_000:
@@ -113,13 +123,18 @@ class NodeServer:
         self.on_text = on_text
         self.context = server_context(key_path, certificate_path, peer_certificate)
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind((host, port))
         self.listener.listen()
         self.listener.settimeout(1)
         self.port = self.listener.getsockname()[1]
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self.connections: set[socket.socket] = set()
+        self.connections_lock = threading.Lock()
 
     def start(self) -> None:
         self.thread.start()
@@ -135,6 +150,8 @@ class NodeServer:
             threading.Thread(target=self._handle, args=(connection,), daemon=True).start()
 
     def _handle(self, raw: socket.socket) -> None:
+        with self.connections_lock:
+            self.connections.add(raw)
         try:
             with self.context.wrap_socket(raw, server_side=True) as connection:
                 peer = ssl.DER_cert_to_PEM_cert(connection.getpeercert(binary_form=True)).encode("ascii")
@@ -142,7 +159,9 @@ class NodeServer:
                     return
                 while not self.stop_event.is_set():
                     request = receive_json(connection)
-                    if request.get("type") == "manifest":
+                    if request.get("type") == "ping":
+                        send_json(connection, {"type": "pong"})
+                    elif request.get("type") == "manifest":
                         send_json(connection, {"type": "manifest", "records": self.engine.manifest()})
                     elif request.get("type") == "text":
                         text = request.get("text")
@@ -172,8 +191,20 @@ class NodeServer:
                         raise ValueError("未知请求")
         except (ConnectionError, OSError, ValueError, KeyError, ssl.SSLError):
             return
+        finally:
+            with self.connections_lock:
+                self.connections.discard(raw)
+            raw.close()
 
     def close(self) -> None:
         self.stop_event.set()
         self.listener.close()
+        with self.connections_lock:
+            connections = list(self.connections)
+        for connection in connections:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            connection.close()
         self.thread.join(timeout=2)

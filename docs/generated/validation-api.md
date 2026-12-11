@@ -27,6 +27,7 @@ Do not edit by hand; regenerate from product and validation Python sources.
   - `_append_messageself, role: str, text: str`
   - `send_textself`
   - `copy_conversationself`
+  - `clear_conversationself`
   - `_build_pairingself, page: ttk.Frame`
   - `_build_historyself, page: ttk.Frame`
   - `_build_settingsself, page: ttk.Frame`
@@ -40,6 +41,10 @@ Do not edit by hand; regenerate from product and validation Python sources.
   - `join_pairself`
   - `_pair_doneself, text: str`
   - `start_serviceself`
+  - `_drop_serviceself`
+  - `disconnect_serviceself`
+  - `reconnect_serviceself`
+  - `check_connectionself`
   - `toggle_pauseself`
   - `open_folderself`
   - `_pollself`
@@ -68,8 +73,10 @@ Do not edit by hand; regenerate from product and validation Python sources.
   - `identity_dirself`
   - `peer_certificateself`
   - `registryself`
+- `run_hiddencommand: list[str], timeout: int`
 - `network_id`
 - `ipv4_summary`
+- `primary_interface`
 - `primary_ipv4`
 - `broadcast_foraddress: str, prefix: int`
 
@@ -123,6 +130,7 @@ Do not edit by hand; regenerate from product and validation Python sources.
   - `__init__self, host: str, port: int, key_path: Path, certificate_path: Path, peer_certificate: Path, chunk_delay: float=0`
   - `manifestself`
   - `open_recordself, requested: Record, offset: int=0`
+  - `pingself`
   - `send_textself, text: str`
   - `closeself`
 - class `NodeServer`
@@ -137,7 +145,9 @@ Do not edit by hand; regenerate from product and validation Python sources.
 - `pair_authcode: str, *parts: str`
 - `parse_peervalue: str`
 - class `PairingManager`
-  - `__init__self, store: ConfigStore, config: AppConfig`
+  - `__init__self, store: ConfigStore, config: AppConfig, renew: bool=False`
+  - `_commit_identityself`
+  - `_rollback_pairself`
   - `offerself, on_code: Callable[[str, int], None], on_done: Callable[[str], None]`
   - `_offerself, on_code, on_done`
   - `joinself, peer: str, code: str, on_done: Callable[[str], None]`
@@ -146,7 +156,8 @@ Do not edit by hand; regenerate from product and validation Python sources.
 ## `intranet/security.py`
 
 - class `PairingError`
-- `create_identityroot: Path, common_name: str`
+- `create_identityroot: Path, common_name: str, valid_days: int=3650`
+- `certificate_expirycertificate_path: Path`
 - `fingerprintcertificate_pem: bytes`
 - class `PairingRegistry`
   - `__init__self, path: Path`
@@ -182,9 +193,15 @@ Do not edit by hand; regenerate from product and validation Python sources.
   - `_start_ioself`
   - `_stop_ioself`
   - `_peersself`
+  - `_connectself, peer: DiscoveredPeer`
+  - `_close_remoteself, remote: RemotePeer`
+  - `_abort_transfersself`
   - `_syncself, peer: DiscoveredPeer`
   - `_loopself`
+  - `check_connectionself`
+  - `_check_connectionself`
   - `send_textself, text: str`
+  - `_text_loopself`
   - `_send_textself, text: str`
   - `toggle_pauseself`
   - `stopself`
@@ -250,6 +267,20 @@ Do not edit by hand; regenerate from product and validation Python sources.
 - `create_corpusroot: Path, large_size: int=128 * 1024 * 1024, small_files: int=200`
 - `main`
 
+## `validation/certificate_rollover.py`
+
+- `certificate_pairstore_a: ConfigStore, store_b: ConfigStore`
+- `renew_pairstore_a: ConfigStore, config_a, store_b: ConfigStore, config_b`
+- `main`
+
+## `validation/connection_recovery.py`
+
+- `make_configroot: Path, device: str, tcp_port: int, discovery_port: int, peer_port: int`
+- `pairhost_store: ConfigStore, host_config: AppConfig, join_store: ConfigStore, join_config: AppConfig`
+- `wait_forpath: Path, timeout: float=6`
+- `wait_connectionservice: IntranetService`
+- `main`
+
 ## `validation/dual_node.py`
 
 - `pair_authcode: str, *parts: str`
@@ -301,6 +332,13 @@ Do not edit by hand; regenerate from product and validation Python sources.
   - `_applyself, peer: SyncEngine, remote: Record, local: Record | None, stats: SyncStats, conflict: bool`
   - `restoreself, entry_id: str`
 
+## `validation/installer_smoke.py`
+
+- `runcommand: list[str]`
+- `autostart_value`
+- `restore_autostartvalue`
+- `main`
+
 ## `validation/network.py`
 
 - class `SocketReader`
@@ -321,6 +359,10 @@ Do not edit by hand; regenerate from product and validation Python sources.
   - `_handleself, raw: socket.socket`
   - `closeself`
 
+## `validation/pairing_robustness.py`
+
+- `main`
+
 ## `validation/perf_sync.py`
 
 - `main`
@@ -330,6 +372,10 @@ Do not edit by hand; regenerate from product and validation Python sources.
 - `main`
 - `wait_textservice: IntranetService, timeout: float=15`
 - `wait_forpath: Path, timeout: float=15`
+
+## `validation/reliability.py`
+
+- `main`
 
 ## `validation/run_checks.py`
 
@@ -361,6 +407,12 @@ Do not edit by hand; regenerate from product and validation Python sources.
 
 ## `validation/smb_baseline.py`
 
+- `main`
+
+## `validation/stability.py`
+
+- `check_hidden_subprocesses`
+- `check_transient_network`
 - `main`
 
 ## `validation/transport.py`

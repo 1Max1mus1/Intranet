@@ -8,7 +8,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .config import AppConfig, ConfigStore, broadcast_for, ipv4_summary, network_id
+from .config import AppConfig, ConfigStore, broadcast_for, network_id, primary_interface
 from .engine import SyncEngine
 from .network import NodeServer, RemotePeer
 from .pairing import parse_peer
@@ -104,6 +104,8 @@ class IntranetService:
             excluded=tuple(config.exclusions),
             history_days=config.history_days,
             history_bytes=config.history_bytes,
+            settle_seconds=2.0,
+            settle_min_bytes=1024 * 1024,
         )
         self.key, self.certificate = store.ensure_identity(config)
         self.registry = store.registry
@@ -119,6 +121,14 @@ class IntranetService:
         self.last_scan = 0.0
         self.last_sync = ""
         self.last_cleanup = 0.0
+        self.remote_lock = threading.Lock()
+        self.active_remotes: set[RemotePeer] = set()
+        self.text_queue: queue.Queue[str] = queue.Queue()
+        self.text_worker: threading.Thread | None = None
+        self.network_checked = 0.0
+        self.current_network = "offline"
+        self.network_grace_until = 0.0
+        self.retry_delays: dict[str, float] = {}
 
     def emit(self, kind: str, **values) -> None:
         self.events.put({"type": kind, "timestamp": time.time(), **values})
@@ -128,20 +138,26 @@ class IntranetService:
             return
         self.stop_event.clear()
         self.running = True
-        self.engine.scan()
         self.worker = threading.Thread(target=self._loop, name="intranet-product", daemon=True)
         self.worker.start()
-        removed = self.engine.history.cleanup()
-        self.last_cleanup = time.monotonic()
-        if removed:
-            self.emit("history_cleanup", text=f"已清理 {removed} 个历史文件", removed=removed)
+        self.text_worker = threading.Thread(target=self._text_loop, name="intranet-text", daemon=True)
+        self.text_worker.start()
         self.emit("status", text="服务已启动")
 
     def _allowed(self) -> bool:
-        current = network_id()
-        allowed = current in self.config.trusted_networks
+        now = time.monotonic()
+        if now - self.network_checked >= 2:
+            current = network_id()
+            self.network_checked = now
+            if current == "offline" and self.current_network in self.config.trusted_networks and now < self.network_grace_until:
+                current = self.current_network
+            else:
+                self.current_network = current
+            if current in self.config.trusted_networks:
+                self.network_grace_until = now + 5
+        allowed = self.current_network in self.config.trusted_networks
         if not allowed:
-            self.emit_throttled("network", f"当前网络未受信任：{current}")
+            self.emit_throttled("network", f"当前网络未受信任：{self.current_network}")
         return allowed
 
     def emit_throttled(self, kind: str, text: str) -> None:
@@ -151,16 +167,18 @@ class IntranetService:
             self.emit(kind, text=text)
 
     def _broadcast(self) -> str:
-        for item in ipv4_summary()["interfaces"]:
+        interface = primary_interface()
+        if interface:
             try:
-                return broadcast_for(item["IPv4"], int(item["Prefix"]))
+                return broadcast_for(interface["IPv4"], int(interface["Prefix"]))
             except (ValueError, KeyError, TypeError):
-                continue
+                pass
         return "255.255.255.255"
 
     def _start_io(self) -> None:
         if self.server:
             return
+        self.registry = self.store.registry
         self.server = NodeServer(
             self.engine,
             self.key,
@@ -190,10 +208,17 @@ class IntranetService:
             self.server.close()
             self.server = None
         self.known.clear()
+        self.retry_delays.clear()
 
     def _peers(self) -> list[DiscoveredPeer]:
-        result = self.discovery.current_peers() if self.discovery else []
-        existing = {(peer.host, peer.port) for peer in result}
+        result = []
+        existing = set()
+        if self.discovery:
+            for peer in self.discovery.current_peers():
+                endpoint = (peer.host, peer.port)
+                if endpoint not in existing:
+                    result.append(peer)
+                    existing.add(endpoint)
         for value in self.config.static_peers:
             try:
                 host, port = parse_peer(value)
@@ -203,20 +228,52 @@ class IntranetService:
                 result.append(DiscoveredPeer(f"static-{host}", host, port, time.monotonic()))
         return result
 
-    def _sync(self, peer: DiscoveredPeer) -> None:
+    def _connect(self, peer: DiscoveredPeer) -> RemotePeer:
+        remote = RemotePeer(peer.host, peer.port, self.key, self.certificate, self.store.peer_certificate)
+        with self.remote_lock:
+            self.active_remotes.add(remote)
+        if self.paused or self.stop_event.is_set():
+            self._close_remote(remote)
+            raise ConnectionError("同步已暂停或断开")
+        return remote
+
+    def _close_remote(self, remote: RemotePeer) -> None:
         try:
-            remote = RemotePeer(peer.host, peer.port, self.key, self.certificate, self.store.peer_certificate)
+            remote.close()
+        finally:
+            with self.remote_lock:
+                self.active_remotes.discard(remote)
+
+    def _abort_transfers(self) -> None:
+        with self.remote_lock:
+            remotes = list(self.active_remotes)
+        for remote in remotes:
+            remote.close()
+
+    def _sync(self, peer: DiscoveredPeer) -> bool:
+        try:
+            remote = self._connect(peer)
             try:
                 stats = self.engine.sync_from(remote)
             finally:
-                remote.close()
+                self._close_remote(remote)
             self.last_sync = time.strftime("%Y-%m-%d %H:%M:%S")
             if any(asdict(stats).values()):
                 self.emit("sync", device=peer.device, stats=asdict(stats))
+            return True
         except (OSError, ValueError, ConnectionError) as exc:
             self.emit_throttled("retry", f"{peer.device}：{exc}")
+            return False
 
     def _loop(self) -> None:
+        try:
+            self.engine.scan()
+            removed = self.engine.history.cleanup()
+            if removed:
+                self.emit("history_cleanup", text=f"已清理 {removed} 个历史文件", removed=removed)
+        except (OSError, ValueError) as exc:
+            self.emit("error", text=str(exc))
+        self.last_cleanup = time.monotonic()
         while not self.stop_event.is_set():
             if time.monotonic() - self.last_cleanup > 86400:
                 removed = self.engine.history.cleanup()
@@ -226,7 +283,10 @@ class IntranetService:
             if self.paused or not self._allowed():
                 self._stop_io()
                 if time.monotonic() - self.last_scan > 5:
-                    self.engine.scan()
+                    try:
+                        self.engine.scan()
+                    except (OSError, ValueError) as exc:
+                        self.emit_throttled("error", str(exc))
                     self.last_scan = time.monotonic()
                 self.stop_event.wait(1)
                 continue
@@ -238,40 +298,86 @@ class IntranetService:
                 self.known = current
                 for peer in self._peers():
                     now = time.monotonic()
-                    if now - self.last_attempt.get(peer.device, 0) < 1:
+                    delay = self.retry_delays.get(peer.device, 1)
+                    if now - self.last_attempt.get(peer.device, 0) < delay:
                         continue
                     self.last_attempt[peer.device] = now
-                    self._sync(peer)
+                    if self._sync(peer):
+                        self.retry_delays.pop(peer.device, None)
+                    else:
+                        self.retry_delays[peer.device] = min(5, max(2, delay * 2))
             except (OSError, ValueError) as exc:
                 self.emit_throttled("error", str(exc))
                 self._stop_io()
             self.stop_event.wait(0.2)
 
+    def check_connection(self) -> None:
+        if not self.running:
+            raise ValueError("请先重连")
+        if self.paused or not self._allowed():
+            raise ValueError("请先恢复同步并连接受信任网络")
+        threading.Thread(target=self._check_connection, daemon=True).start()
+
+    def _check_connection(self) -> None:
+        peers = self._peers()
+        if not peers:
+            self.emit("connection", connected=False, text="尚未发现设备，请检查地址或网络")
+            return
+        last_error = ""
+        for peer in peers:
+            try:
+                remote = self._connect(peer)
+                try:
+                    remote.ping()
+                finally:
+                    self._close_remote(remote)
+                self.emit("connection", connected=True, device=peer.device, text=f"连接正常：{peer.device}")
+                return
+            except (OSError, ValueError, ConnectionError) as exc:
+                last_error = str(exc)
+        self.emit("connection", connected=False, text=f"连接失败：{last_error}")
+
     def send_text(self, text: str) -> None:
         if not text.strip():
             raise ValueError("请输入要传输的文字")
+        if not self.running:
+            raise ValueError("请先重连")
         if self.paused or not self._allowed():
             raise ValueError("请先恢复同步并连接受信任网络")
-        threading.Thread(target=self._send_text, args=(text,), daemon=True).start()
+        self.text_queue.put(text)
+
+    def _text_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                text = self.text_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            self._send_text(text)
 
     def _send_text(self, text: str) -> None:
         peers = self._peers()
         if not peers:
-            self.emit("error", text="尚未发现可传输文字的设备")
+            self.emit("text_error", text="尚未发现可传输文字的设备")
             return
-        peer = peers[0]
-        try:
-            remote = RemotePeer(peer.host, peer.port, self.key, self.certificate, self.store.peer_certificate)
+        last_error = ""
+        for peer in peers:
             try:
-                remote.send_text(text)
-            finally:
-                remote.close()
-            self.emit("text_sent", text=text)
-        except (OSError, ValueError, ConnectionError) as exc:
-            self.emit("error", text=f"文字发送失败：{exc}")
+                remote = self._connect(peer)
+                try:
+                    remote.send_text(text)
+                finally:
+                    self._close_remote(remote)
+                self.emit("text_sent", text=text)
+                return
+            except (OSError, ValueError, ConnectionError) as exc:
+                last_error = str(exc)
+        self.emit("text_error", text=f"文字发送失败：{last_error}")
 
     def toggle_pause(self) -> None:
         self.paused = not self.paused
+        if self.paused:
+            self._stop_io()
+            self._abort_transfers()
         self.emit("status", text="已暂停" if self.paused else "已恢复")
 
     def stop(self) -> None:
@@ -280,7 +386,7 @@ class IntranetService:
         self.running = False
         self.stop_event.set()
         self._stop_io()
-        self.engine.scan()
+        self._abort_transfers()
         self.emit("status", text="服务已停止")
 
     def history_entries(self) -> list[dict]:

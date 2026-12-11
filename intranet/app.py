@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import json
 import os
 import queue
 import time
 import tkinter as tk
+from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from . import autostart, theme
 from .config import AppConfig, ConfigStore, network_id, primary_ipv4
 from .pairing import PairingManager
+from .security import certificate_expiry
 from .service import IntranetService
 from .tray import TrayController
 
@@ -19,6 +22,8 @@ class IntranetApp:
         self.root = root
         self.store = store or ConfigStore()
         self.config = self.store.load()
+        self.message_log_path = self.store.data_dir / "messages.json"
+        self.messages: list[dict] = self._load_messages()
         self.service: IntranetService | None = None
         self.root.title("Intranet")
         self.root.geometry("1100x760")
@@ -26,6 +31,7 @@ class IntranetApp:
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
         theme.apply(root)
         self.status = tk.StringVar(value="尚未启动")
+        self.connection = tk.StringVar(value="连接状态：未连接")
         self.network = tk.StringVar(value=f"当前网络：{network_id()}")
         self.folder = tk.StringVar(value=self.config.folder)
         self.device_name = tk.StringVar(value=self.config.device_name)
@@ -106,7 +112,11 @@ class IntranetApp:
         actions.pack(fill=tk.X, pady=(0, 12))
         ttk.Button(actions, text="启动同步", style="Accent.TButton", command=self.start_service).pack(side=tk.LEFT)
         ttk.Button(actions, text="暂停 / 恢复", style="Secondary.TButton", command=self.toggle_pause).pack(side=tk.LEFT, padx=8)
-        ttk.Button(actions, text="打开文件夹", style="Secondary.TButton", command=self.open_folder).pack(side=tk.LEFT)
+        ttk.Button(actions, text="检查连接", style="Secondary.TButton", command=self.check_connection).pack(side=tk.LEFT)
+        ttk.Button(actions, text="断开", style="Secondary.TButton", command=self.disconnect_service).pack(side=tk.LEFT, padx=8)
+        ttk.Button(actions, text="重连", style="Secondary.TButton", command=self.reconnect_service).pack(side=tk.LEFT)
+        ttk.Button(actions, text="打开文件夹", style="Secondary.TButton", command=self.open_folder).pack(side=tk.LEFT, padx=8)
+        ttk.Label(page, textvariable=self.connection, style="CardMuted.TLabel").pack(anchor=tk.W, pady=(0, 6))
         ttk.Label(page, textvariable=self.status, style="Status.TLabel", wraplength=680).pack(anchor=tk.W, pady=(0, 12))
         log_card = self._card(page)
         ttk.Label(log_card, text="运行日志", style="Section.TLabel").pack(anchor=tk.W, pady=(0, 8))
@@ -122,18 +132,51 @@ class IntranetApp:
         actions.pack(fill=tk.X)
         ttk.Button(actions, text="立即发送", style="Accent.TButton", command=self.send_text).pack(side=tk.LEFT)
         ttk.Button(actions, text="清空", style="Secondary.TButton", command=lambda: self.text_composer.delete("1.0", tk.END)).pack(side=tk.LEFT, padx=8)
+        ttk.Label(page, textvariable=self.status, style="Status.TLabel", wraplength=680).pack(anchor=tk.W, pady=(0, 8))
         conversation = self._card(page)
         ttk.Label(conversation, text="传输记录", style="Section.TLabel").pack(anchor=tk.W, pady=(0, 8))
         self.conversation = tk.Text(conversation, height=10, wrap=tk.WORD, state=tk.DISABLED, bd=0, bg="#FFFFFF", fg="#1D1D1F", font=("Microsoft YaHei UI", 10))
         self.conversation.pack(fill=tk.BOTH, expand=True)
-        ttk.Button(conversation, text="复制全部记录", style="Secondary.TButton", command=self.copy_conversation).pack(anchor=tk.W, pady=(8, 0))
+        for message in self.messages:
+            self._render_message(message["role"], message["text"], message["time"])
+        ttk.Button(conversation, text="复制全部记录", style="Secondary.TButton", command=self.copy_conversation).pack(side=tk.LEFT, pady=(8, 0))
+        ttk.Button(conversation, text="清空记录", style="Secondary.TButton", command=self.clear_conversation).pack(side=tk.LEFT, padx=8, pady=(8, 0))
+
+    def _load_messages(self) -> list[dict]:
+        try:
+            values = json.loads(self.message_log_path.read_text(encoding="utf-8"))
+            if not isinstance(values, list):
+                return []
+            result = []
+            for value in values[-2000:]:
+                if isinstance(value, dict) and {"role", "text", "time"} <= value.keys():
+                    result.append({"role": str(value["role"]), "text": str(value["text"]), "time": str(value["time"])})
+            return result
+        except (OSError, ValueError, TypeError):
+            return []
+
+    def _save_messages(self) -> None:
+        temporary = self.message_log_path.with_suffix(".tmp")
+        try:
+            temporary.write_text(json.dumps(self.messages[-2000:], ensure_ascii=False), encoding="utf-8")
+            os.replace(temporary, self.message_log_path)
+        except OSError:
+            pass
+
+    def _render_message(self, role: str, text: str, stamp: str) -> None:
+        self.conversation.configure(state=tk.NORMAL)
+        self.conversation.insert(tk.END, f"{role} · {stamp}" + chr(10) + text + chr(10) + chr(10))
+        if int(self.conversation.index("end-1c").split(".")[0]) > 2000:
+            self.conversation.delete("1.0", "101.0")
+        self.conversation.configure(state=tk.DISABLED)
+        self.conversation.see(tk.END)
 
     def _append_message(self, role: str, text: str) -> None:
         stamp = time.strftime("%H:%M:%S")
-        self.conversation.configure(state=tk.NORMAL)
-        self.conversation.insert(tk.END, f"{role} · {stamp}\n{text}\n\n")
-        self.conversation.configure(state=tk.DISABLED)
-        self.conversation.see(tk.END)
+        self.messages.append({"role": role, "text": text, "time": stamp})
+        self.messages = self.messages[-2000:]
+        self._save_messages()
+        self._render_message(role, text, stamp)
 
     def send_text(self) -> None:
         text = self.text_composer.get("1.0", "end-1c")
@@ -150,6 +193,13 @@ class IntranetApp:
         self.root.clipboard_append(self.conversation.get("1.0", "end-1c"))
         self.status.set("传输记录已复制")
 
+    def clear_conversation(self) -> None:
+        self.messages = []
+        self._save_messages()
+        self.conversation.configure(state=tk.NORMAL)
+        self.conversation.delete("1.0", tk.END)
+        self.conversation.configure(state=tk.DISABLED)
+
     def _build_pairing(self, page: ttk.Frame) -> None:
         host = self._card(page)
         ttk.Label(host, text="在这台电脑上生成配对码", style="Section.TLabel").grid(row=0, column=0, sticky=tk.W, pady=(0, 4))
@@ -165,6 +215,10 @@ class IntranetApp:
         ttk.Entry(join, textvariable=self.pair_code).grid(row=2, column=1, sticky=tk.EW)
         ttk.Button(join, text="完成配对", style="Accent.TButton", command=self.join_pair).grid(row=3, column=1, sticky=tk.W, pady=(10, 0))
         self.pair_status = tk.StringVar(value="两台电脑只需配对一次")
+        expiry = certificate_expiry(self.store.identity_dir / "device-cert.pem")
+        if expiry and (expiry - datetime.now(timezone.utc)).total_seconds() < 30 * 86400:
+            message = expiry.astimezone().strftime("%Y-%m-%d %H:%M")
+            self.pair_status.set(f"设备证书将于 {message} 到期；请在两台电脑上重新配对以更新证书")
         ttk.Label(page, textvariable=self.pair_status, style="Status.TLabel", wraplength=650).pack(anchor=tk.W, pady=8)
 
     def _build_history(self, page: ttk.Frame) -> None:
@@ -196,6 +250,9 @@ class IntranetApp:
         ttk.Button(page, text="保存设置", style="Accent.TButton", command=self.save_settings).pack(anchor=tk.W)
 
     def choose_folder(self) -> None:
+        if self.service and self.service.running:
+            messagebox.showinfo("请先断开", "更改同步文件夹前，请先点击“断开”。")
+            return
         selected = filedialog.askdirectory(initialdir=self.folder.get() or str(Path.home()))
         if selected:
             self.folder.set(selected)
@@ -204,6 +261,8 @@ class IntranetApp:
         folder = self.folder.get().strip()
         if not folder:
             raise ValueError("请选择同步文件夹")
+        if self.service and self.service.running and Path(folder).resolve() != self.service.engine.root:
+            raise ValueError("更改同步文件夹前，请先点击“断开”")
         Path(folder).mkdir(parents=True, exist_ok=True)
         self.config.folder = folder
         self.config.device_name = self.device_name.get().strip() or "Windows 设备"
@@ -218,8 +277,10 @@ class IntranetApp:
 
     def save_settings(self) -> None:
         try:
+            if self.service and self.service.running:
+                raise ValueError("保存设置前，请先点击“断开”；重连后设置生效")
             self.save_config()
-            self.status.set("设置已保存；重启同步服务后全部生效")
+            self.status.set("设置已保存；重连同步服务后全部生效")
         except (OSError, ValueError, tk.TclError) as exc:
             messagebox.showerror("保存失败", str(exc))
 
@@ -236,7 +297,8 @@ class IntranetApp:
     def host_pair(self) -> None:
         try:
             self.save_config()
-            manager = PairingManager(self.store, self.config)
+            self._drop_service()
+            manager = PairingManager(self.store, self.config, renew=True)
             manager.offer(self._pair_code_ready, self._pair_done)
             self.pair_status.set("正在等待另一台电脑输入配对码…")
         except (OSError, ValueError) as exc:
@@ -258,7 +320,8 @@ class IntranetApp:
             return
         try:
             self.save_config()
-            manager = PairingManager(self.store, self.config)
+            self._drop_service()
+            manager = PairingManager(self.store, self.config, renew=True)
             manager.join(self.peer_address.get().strip(), self.pair_code.get().strip(), self._pair_done)
             self.pair_status.set("正在配对…")
         except (OSError, ValueError) as exc:
@@ -270,6 +333,7 @@ class IntranetApp:
             if text == "配对成功" or text.startswith("已与"):
                 self.config.setup_complete = True
                 self.store.save(self.config)
+                self._drop_service()
                 self.start_service()
         self.root.after(0, complete)
 
@@ -283,20 +347,68 @@ class IntranetApp:
                 raise ValueError("请先在“设备配对”页面完成配对")
             self.service = IntranetService(self.store, self.config)
             self.service.start()
+            self.connection.set("连接状态：等待检查")
             self.status.set("后台同步已启动")
         except (OSError, ValueError) as exc:
             messagebox.showerror("无法启动", str(exc))
+
+    def _drop_service(self) -> None:
+        service = self.service
+        self.service = None
+        if service:
+            service.stop()
+        self.tray.set_paused(False)
+
+    def disconnect_service(self) -> None:
+        self._drop_service()
+        self.connection.set("连接状态：已断开")
+        self.status.set("已断开；配对和同步数据已保留")
+
+    def reconnect_service(self) -> None:
+        self._drop_service()
+        self.start_service()
+        if self.service and self.service.running:
+            self.status.set("正在使用最新配对记录重连")
+
+    def check_connection(self) -> None:
+        try:
+            if not self.service:
+                raise ValueError("请先重连")
+            self.connection.set("连接状态：正在检查…")
+            self.service.check_connection()
+        except ValueError as exc:
+            messagebox.showerror("无法检查连接", str(exc))
 
     def toggle_pause(self) -> None:
         if self.service:
             self.service.toggle_pause()
             self.tray.set_paused(self.service.paused)
+            self.connection.set("连接状态：已暂停" if self.service.paused else "连接状态：等待检查")
 
     def open_folder(self) -> None:
         if self.folder.get() and Path(self.folder.get()).is_dir():
             os.startfile(self.folder.get())
 
     def _poll(self) -> None:
+        try:
+            self._poll_once()
+        except Exception as exc:
+            try:
+                self.status.set(f"界面刷新异常：{exc}")
+            except Exception:
+                pass
+        finally:
+            try:
+                alive = self.root.winfo_exists()
+            except Exception:
+                alive = False
+            if alive:
+                try:
+                    self.root.after(500, self._poll)
+                except Exception:
+                    pass
+
+    def _poll_once(self) -> None:
         if self.service:
             while True:
                 try:
@@ -304,12 +416,16 @@ class IntranetApp:
                 except queue.Empty:
                     break
                 kind = event["type"]
-                if kind in ("status", "network", "retry", "error"):
+                if kind == "connection":
+                    self.connection.set(f"连接状态：{event['text']}")
+                    self.status.set(event["text"])
+                elif kind in ("status", "network", "retry", "error"):
                     self.status.set(event.get("text", kind))
                 elif kind == "discovered":
                     self.status.set(f"已发现设备 {event['device']}")
                 elif kind == "sync":
                     stats = event["stats"]
+                    self.connection.set(f"连接状态：已连接 {event['device']}")
                     if stats.get("conflicts"):
                         self.status.set(f"发现 {stats['conflicts']} 个文件冲突，请检查冲突副本")
                         self.tray.notify(self.status.get())
@@ -324,14 +440,16 @@ class IntranetApp:
                     self._append_message("我", event["text"])
                     self.text_composer.delete("1.0", tk.END)
                     self.status.set("文字已送达")
+                elif kind == "text_error":
+                    self.status.set(event["text"])
+                    self._append_message("系统", event["text"])
+                    self.tray.notify(event["text"])
                 elif kind == "history_cleanup":
                     self.status.set(event["text"])
                     self.tray.notify(event["text"])
-                if kind in ("status", "network", "retry", "error", "discovered"):
+                if kind in ("status", "network", "retry", "error", "discovered", "connection"):
                     self._append_log(event)
             self.tray.set_status(self.status.get())
-        if self.root.winfo_exists():
-            self.root.after(500, self._poll)
 
     def _append_log(self, event: dict) -> None:
         text = time.strftime("%H:%M:%S", time.localtime(event["timestamp"])) + "  " + str(event.get("text", event))
@@ -374,5 +492,9 @@ class IntranetApp:
 
 def run(background: bool = False) -> None:
     root = tk.Tk()
-    IntranetApp(root, background=background)
-    root.mainloop()
+    try:
+        IntranetApp(root, background=background)
+        root.mainloop()
+    except (OSError, ValueError) as exc:
+        messagebox.showerror("Intranet 无法启动", str(exc))
+        root.destroy()
